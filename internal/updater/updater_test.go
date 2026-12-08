@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha512"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
@@ -319,7 +321,7 @@ func TestHardLimitReader(t *testing.T) {
 func TestDecompressionBombProtection(t *testing.T) {
 	// Verify that hardLimitReader prevents unbounded decompression in an io.Copy buffer pipeline
 	oversizedData := bytes.Repeat([]byte("A"), 1024*1024) // 1MB payload
-	smallLimit := int64(256 * 1024)                        // 256KB limit
+	smallLimit := int64(256 * 1024)                       // 256KB limit
 	r := &hardLimitReader{r: bytes.NewReader(oversizedData), limit: smallLimit}
 
 	var out bytes.Buffer
@@ -333,4 +335,178 @@ func TestDecompressionBombProtection(t *testing.T) {
 	}
 }
 
+func TestVerifySHA512(t *testing.T) {
+	content := []byte("fake tarball bytes")
+	f := filepath.Join(t.TempDir(), "pkg.tar.gz")
+	if err := os.WriteFile(f, content, 0600); err != nil {
+		t.Fatalf("write test file: %v", err)
+	}
+	sum := sha512.Sum512(content)
+	correct := hex.EncodeToString(sum[:])
+	divergentSum := sha512.Sum512([]byte("other bytes"))
 
+	cases := []struct {
+		name     string
+		expected string
+		wantErr  bool
+	}{
+		{"correct", correct, false},
+		{"correct_uppercase", strings.ToUpper(correct), false},
+		{"missing", "", true},
+		{"short_sha256_length", hex.EncodeToString(sum[:32]), true},
+		{"non_hex", strings.Repeat("z", 128), true},
+		{"odd_length", correct[:127], true},
+		{"divergent", hex.EncodeToString(divergentSum[:]), true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := verifySHA512(f, tc.expected)
+			if tc.wantErr && err == nil {
+				t.Errorf("verifySHA512(%q) = nil, want error", tc.expected)
+			}
+			if !tc.wantErr && err != nil {
+				t.Errorf("verifySHA512(correct) = %v, want nil", err)
+			}
+		})
+	}
+}
+
+func TestSHA512Required(t *testing.T) {
+	// Only the CLI downloads via a manifest that provides a checksum;
+	// IDE/Hub releases are scraped from HTML and carry none.
+	if !sha512Required(config.CLIApp) {
+		t.Errorf("sha512Required(CLIApp) = false, want true")
+	}
+	if sha512Required(config.IDEApp) {
+		t.Errorf("sha512Required(IDEApp) = true, want false")
+	}
+	if sha512Required(config.HubApp) {
+		t.Errorf("sha512Required(HubApp) = true, want false")
+	}
+}
+
+// makeCLITarball builds an in-memory .tar.gz containing a single executable
+// named "antigravity" with the given content.
+func makeCLITarball(t *testing.T, content []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gw)
+	if err := tw.WriteHeader(&tar.Header{
+		Name:     "antigravity",
+		Mode:     0755,
+		Size:     int64(len(content)),
+		Typeflag: tar.TypeReg,
+	}); err != nil {
+		t.Fatalf("write tar header: %v", err)
+	}
+	if _, err := tw.Write(content); err != nil {
+		t.Fatalf("write tar content: %v", err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar: %v", err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("close gzip: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestUpdateCLISHA512Required(t *testing.T) {
+	binContent := []byte("#!/bin/sh\necho agy-test\n")
+	tarball := makeCLITarball(t, binContent)
+	sum := sha512.Sum512(tarball)
+	correct := hex.EncodeToString(sum[:])
+	otherSum := sha512.Sum512([]byte("other tarball"))
+	divergent := hex.EncodeToString(otherSum[:])
+
+	cases := []struct {
+		name    string
+		sha512  string
+		wantErr bool
+	}{
+		{"valid_sha512_installs", correct, false},
+		{"missing_sha512_aborts", "", true},
+		{"invalid_sha512_aborts", "not-a-checksum", true},
+		{"divergent_sha512_aborts", divergent, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+
+			m, err := manifest.Load()
+			if err != nil {
+				t.Fatalf("load manifest: %v", err)
+			}
+
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/manifest.json":
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = fmt.Fprintf(w, `{"version": "1.2.3", "url": "http://%s/agy.tar.gz", "sha512": %q}`+"\n", r.Host, tc.sha512)
+				case "/agy.tar.gz":
+					_, _ = w.Write(tarball)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer ts.Close()
+
+			spec := config.AppSpec{
+				ID:               "test-cli",
+				Name:             "Test CLI",
+				BinaryName:       "test-cli",
+				ManifestURL:      ts.URL + "/manifest.json",
+				TarballInnerName: "antigravity",
+				IsGUI:            false,
+			}
+
+			binDir, err := xdg.BinDir()
+			if err != nil {
+				t.Fatalf("resolve bin dir: %v", err)
+			}
+			destPath := filepath.Join(binDir, spec.BinaryName)
+
+			// Pre-seed the destination: a failed update must not touch it.
+			sentinel := []byte("previous install - must survive aborted update\n")
+			if err := os.MkdirAll(binDir, 0750); err != nil {
+				t.Fatalf("mkdir bin dir: %v", err)
+			}
+			if err := os.WriteFile(destPath, sentinel, 0755); err != nil {
+				t.Fatalf("seed destination: %v", err)
+			}
+
+			res := Update(context.Background(), spec, m, 1)
+			if tc.wantErr {
+				if res.IsOk() {
+					t.Fatalf("Update succeeded with sha512 %q, want failure", tc.sha512)
+				}
+				got, err := os.ReadFile(destPath)
+				if err != nil {
+					t.Fatalf("read destination after aborted update: %v", err)
+				}
+				if !bytes.Equal(got, sentinel) {
+					t.Errorf("aborted update modified %q: got %q, want sentinel untouched", destPath, got)
+				}
+				return
+			}
+
+			if res.IsErr() {
+				t.Fatalf("Update with valid sha512 failed: %v", res.Error())
+			}
+			summary, _ := res.Unwrap()
+			if !summary.SHA512Verified {
+				t.Errorf("SHA512Verified = false, want true")
+			}
+			got, err := os.ReadFile(destPath)
+			if err != nil {
+				t.Fatalf("read installed binary: %v", err)
+			}
+			if !bytes.Equal(got, binContent) {
+				t.Errorf("installed binary = %q, want %q", got, binContent)
+			}
+		})
+	}
+}
