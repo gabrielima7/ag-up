@@ -44,8 +44,8 @@ import (
 )
 
 // Version is the current release of ag-up.
-// Override at build time: go build -ldflags "-X main.Version=v0.2.1" .
-const Version = "v0.2.1"
+// Override at build time: go build -ldflags "-X main.Version=v0.2.2" .
+var Version = "v0.2.2"
 
 func main() {
 	// -----------------------------------------------------------------------
