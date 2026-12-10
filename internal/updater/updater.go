@@ -11,6 +11,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha512"
+	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -104,10 +105,13 @@ type AppUpdateSummary struct {
 }
 
 // verifySHA512 computes the SHA-512 hash of the file at path and compares it
-// against expected (hex string). Returns nil if they match or if expected is empty.
+// against expected (hex string) in constant time. The checksum is mandatory:
+// an empty or malformed expected value (anything other than 128 hex chars)
+// fails verification, so a tarball is never installed unverified.
 func verifySHA512(path, expected string) error {
-	if expected == "" {
-		return nil
+	expectedHash, err := hex.DecodeString(expected)
+	if err != nil || len(expectedHash) != sha512.Size {
+		return fmt.Errorf("sha512: expected checksum for %q must be 128 hexadecimal characters", path)
 	}
 
 	f, err := os.Open(path)
@@ -124,16 +128,23 @@ func verifySHA512(path, expected string) error {
 		return fmt.Errorf("sha512: hash %q: %w", path, err)
 	}
 
-	actual := hex.EncodeToString(h.Sum(nil))
-	if !strings.EqualFold(actual, expected) {
+	actual := h.Sum(nil)
+	if subtle.ConstantTimeCompare(actual, expectedHash) != 1 {
 		return fmt.Errorf(
 			"sha512: checksum mismatch for %q\n  expected: %s\n  actual:   %s",
-			path, expected, actual,
+			path, expected, hex.EncodeToString(actual),
 		)
 	}
 
 	slog.Info("updater: sha512 verified", "path", path)
 	return nil
+}
+
+// sha512Required reports whether a SHA-512 checksum is mandatory for spec.
+// Only the CLI downloads via a manifest that provides one; IDE/Hub releases
+// are scraped from an HTML page that carries no checksum.
+func sha512Required(spec config.AppSpec) bool {
+	return spec.ManifestURL != ""
 }
 
 // extractCLI extracts only the binary named spec.TarballInnerName from the tarball
@@ -688,7 +699,8 @@ func runPostInstallHook(ctx context.Context, spec config.AppSpec) {
 // Update performs the complete update lifecycle for a single AppSpec:
 //  1. Check the remote version (with retries).
 //  2. Download the release tarball via DownloadTarGz.
-//  3. Verify SHA-512 checksum (if provided by manifest).
+//  3. Verify SHA-512 checksum (mandatory for CLI; IDE/Hub have no checksum
+//     and install with a warning instead).
 //  4. Extract and install using app-type-aware logic (always clean-wipes first).
 //  5. Generate a .desktop launcher for GUI apps.
 //  6. Run post-install hook for CLI (agy install).
@@ -761,6 +773,10 @@ func Update(
 	defer func() { _ = os.Remove(tarGzPath) }()
 
 	// --- Step 3: SHA-512 security validation ---
+	// A checksum, when present, is always verified. When absent it is
+	// mandatory for the CLI (its manifest always provides one) and aborts
+	// the update; IDE/Hub releases carry no checksum, so they install with
+	// a warning instead of failing.
 	if cr.ExpectedSHA512 != "" {
 		safePrint("  [%s] Verifying integrity (SHA-512)...\n", spec.ID)
 		if err := verifySHA512(tarGzPath, cr.ExpectedSHA512); err != nil {
@@ -772,6 +788,17 @@ func Update(
 			return result.Err[AppUpdateSummary](summary.Error)
 		}
 		summary.SHA512Verified = true
+	} else if sha512Required(spec) {
+		summary.Error = fmt.Errorf("updater: integrity check failed for %s: manifest provides no sha512 checksum", spec.ID)
+		slog.Error("updater: sha512 missing — aborting installation",
+			"app_id", spec.ID,
+		)
+		return result.Err[AppUpdateSummary](summary.Error)
+	} else {
+		safePrint("  [%s] WARNING: no SHA-512 checksum available — installing unverified\n", spec.ID)
+		slog.Warn("updater: no sha512 checksum — installing unverified",
+			"app_id", spec.ID,
+		)
 	}
 
 	// --- Step 4: Extract and install (app-type-aware) ---
