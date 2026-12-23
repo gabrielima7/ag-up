@@ -29,6 +29,9 @@ const userAgent = "ag-up/" + Version
 // downloadTimeout caps the total duration allowed for a single tarball download (including retries).
 const downloadTimeout = 10 * time.Minute
 
+// maxDownloadSize caps the maximum tarball size written to disk (2 GiB) to prevent disk exhaustion.
+var maxDownloadSize int64 = 2 * 1024 * 1024 * 1024
+
 // downloaderClient is a package-level HTTP client shared across all download
 // attempts. Reusing a single client and its underlying transport means:
 //   - TCP connection pooling is preserved between retry attempts.
@@ -61,7 +64,9 @@ func isNonRetryableError(err error) bool {
 	return strings.Contains(errStr, "HTTP 404") ||
 		strings.Contains(errStr, "HTTP 403") ||
 		strings.Contains(errStr, "HTTP 400") ||
-		strings.Contains(errStr, "HTTP 401")
+		strings.Contains(errStr, "HTTP 401") ||
+		strings.Contains(errStr, "hard limit exceeded") ||
+		strings.Contains(errStr, "exceeds max download size")
 }
 
 // DownloadTarGz fetches the tarball at rawURL and writes it to a uniquely
@@ -138,10 +143,15 @@ func DownloadTarGz(ctx context.Context, rawURL, appID string, maxRetries int) (s
 				)
 			}
 
+			if resp.ContentLength > maxDownloadSize {
+				return fmt.Errorf("downloader: content length %d exceeds max download size %d for %q", resp.ContentLength, maxDownloadSize, appID)
+			}
+
 			bufPtr := copyBufPool.Get().(*[]byte)
 			defer copyBufPool.Put(bufPtr)
 
-			written, err := io.CopyBuffer(f, resp.Body, *bufPtr)
+			limitReader := &hardLimitReader{r: resp.Body, limit: maxDownloadSize}
+			written, err := io.CopyBuffer(f, limitReader, *bufPtr)
 			if err != nil {
 				if reqCtx.Err() != nil {
 					return fmt.Errorf("downloader: body copy cancelled for %q: %w", appID, reqCtx.Err())
