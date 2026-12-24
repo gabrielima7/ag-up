@@ -5,7 +5,6 @@
 package desktop
 
 import (
-	"bufio"
 	"fmt"
 	"log/slog"
 	"os"
@@ -36,6 +35,14 @@ StartupWMClass={{.StartupWMClass}}
 // compiledDesktopTemplate is the pre-compiled template for generating desktop entries.
 var compiledDesktopTemplate = template.Must(template.New("desktop").Parse(desktopTemplate))
 
+var newlineStripper = strings.NewReplacer("\r", "", "\n", "")
+
+// sanitizeDesktopValue strips control characters and line breaks so a single
+// field cannot inject extra keys or sections into a .desktop file.
+func sanitizeDesktopValue(s string) string {
+	return newlineStripper.Replace(guard.SanitizeString(s))
+}
+
 // desktopData is the data bag fed into desktopTemplate.
 type desktopData struct {
 	Name           string
@@ -55,6 +62,11 @@ func Generate(spec config.AppSpec, binaryPath string) error {
 		return nil
 	}
 
+	safeID := sanitizeDesktopValue(spec.ID)
+	if safeID == "" || safeID != spec.ID || safeID == "." || safeID == ".." || strings.ContainsAny(safeID, `/\`) {
+		return fmt.Errorf("desktop: invalid app ID %q", spec.ID)
+	}
+
 	appsDir, err := xdg.ApplicationsDir()
 	if err != nil {
 		return fmt.Errorf("desktop: resolve applications dir: %w", err)
@@ -66,15 +78,15 @@ func Generate(spec config.AppSpec, binaryPath string) error {
 
 	// Sanitise all string fields before rendering.
 	data := desktopData{
-		Name:           guard.SanitizeString(spec.Name),
-		Comment:        guard.SanitizeString(spec.Comment),
-		Exec:           guard.SanitizeString(binaryPath),
-		Icon:           guard.SanitizeString(spec.DesktopIcon),
-		Categories:     guard.SanitizeString(spec.Categories),
-		StartupWMClass: guard.SanitizeString(spec.StartupWMClass),
+		Name:           sanitizeDesktopValue(spec.Name),
+		Comment:        sanitizeDesktopValue(spec.Comment),
+		Exec:           sanitizeDesktopValue(binaryPath),
+		Icon:           sanitizeDesktopValue(spec.DesktopIcon),
+		Categories:     sanitizeDesktopValue(spec.Categories),
+		StartupWMClass: sanitizeDesktopValue(spec.StartupWMClass),
 	}
 
-	destPath := filepath.Join(appsDir, guard.SanitizeString(spec.ID)+".desktop")
+	destPath := filepath.Join(appsDir, safeID+".desktop")
 
 	dir, file := filepath.Split(destPath)
 	f, err := os.CreateTemp(dir, file+".tmp.*")
@@ -108,21 +120,6 @@ func Generate(spec config.AppSpec, binaryPath string) error {
 		return fmt.Errorf("desktop: rename to %q: %w", destPath, err)
 	}
 
-	return nil
-}
-
-// Remove deletes the .desktop launcher for the given app ID, if it exists.
-// It is safe to call even when the file does not exist (idempotent).
-func Remove(appID string) error {
-	appsDir, err := xdg.ApplicationsDir()
-	if err != nil {
-		return fmt.Errorf("desktop: resolve applications dir: %w", err)
-	}
-
-	destPath := filepath.Join(appsDir, guard.SanitizeString(appID)+".desktop")
-	if err := os.Remove(destPath); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("desktop: remove %q: %w", destPath, err)
-	}
 	return nil
 }
 
@@ -183,7 +180,7 @@ func SyncLegacyLaunchers(spec config.AppSpec, newBinaryPath string) {
 				continue
 			}
 			path := filepath.Join(dir, e.Name())
-			if updated := maybeUpdateDesktopExec(path, spec, newBinaryPath); updated {
+			if updated := maybeUpdateDesktopExec(path, spec, newBinaryPath, home); updated {
 				slog.Info("desktop: legacy launcher updated",
 					"app_id", spec.ID,
 					"file", path,
@@ -195,10 +192,15 @@ func SyncLegacyLaunchers(spec config.AppSpec, newBinaryPath string) {
 }
 
 // maybeUpdateDesktopExec reads a single .desktop file, checks if it is a
-// legacy launcher for spec, and rewrites the Exec= line if needed.
+// legacy launcher for spec, and rewrites the [Desktop Entry] Exec= line if needed.
 // Returns true if the file was modified.
-func maybeUpdateDesktopExec(path string, spec config.AppSpec, newBinaryPath string) bool {
+func maybeUpdateDesktopExec(path string, spec config.AppSpec, newBinaryPath, home string) bool {
 	path = filepath.Clean(path)
+	safeExec := sanitizeDesktopValue(newBinaryPath)
+	if safeExec == "" {
+		return false
+	}
+
 	// #nosec G703
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -213,46 +215,41 @@ func maybeUpdateDesktopExec(path string, spec config.AppSpec, newBinaryPath stri
 		return false
 	}
 
-	// Parse existing Exec= value.
+	// Parse and locate Exec= inside [Desktop Entry] in a single pass
+	// (avoids bufio.Scanner's 64KB line limit and preserves all other sections).
+	lines := strings.Split(content, "\n")
 	var currentExec string
-	scanner := bufio.NewScanner(strings.NewReader(content))
-	for scanner.Scan() {
-		line := scanner.Text()
-		if strings.HasPrefix(line, "Exec=") {
+	execIdx := -1
+	inDesktopEntry := false
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			inDesktopEntry = trimmed == "[Desktop Entry]"
+			continue
+		}
+		if inDesktopEntry && strings.HasPrefix(line, "Exec=") {
 			currentExec = strings.TrimPrefix(line, "Exec=")
+			execIdx = i
 			break
 		}
 	}
 
 	// No Exec= found, or already points to the correct binary.
-	if currentExec == "" || currentExec == newBinaryPath {
+	if execIdx < 0 || currentExec == "" || currentExec == safeExec {
 		return false
 	}
 
 	// Skip desktop files that are already managed by ag-up (pointing to our
 	// managed paths) — avoid double-updating.
-	managedDir := filepath.Join(func() string { h, _ := os.UserHomeDir(); return h }(),
-		".local", "share", "antigravity")
-	if strings.HasPrefix(currentExec, managedDir) {
-		return false
-	}
-
-	// Rewrite the Exec= line.
-	var newLines []string
-	scanner = bufio.NewScanner(strings.NewReader(content))
-	for scanner.Scan() {
-		line := scanner.Text()
-		if strings.HasPrefix(line, "Exec=") {
-			newLines = append(newLines, "Exec="+newBinaryPath)
-		} else {
-			newLines = append(newLines, line)
+	if home != "" {
+		managedPrefix := filepath.Join(home, ".local", "share", "antigravity") + string(filepath.Separator)
+		if strings.HasPrefix(currentExec, managedPrefix) {
+			return false
 		}
 	}
-	newContent := strings.Join(newLines, "\n")
-	// Preserve trailing newline if original had one.
-	if strings.HasSuffix(content, "\n") && !strings.HasSuffix(newContent, "\n") {
-		newContent += "\n"
-	}
+
+	lines[execIdx] = "Exec=" + safeExec
+	newContent := strings.Join(lines, "\n")
 
 	// Atomic write.
 	dir, base := filepath.Split(path)
