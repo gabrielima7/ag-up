@@ -94,6 +94,9 @@ func newInteractiveReader(ctx context.Context, r *bufio.Reader) *interactiveRead
 			defer close(readDone)
 			for {
 				line, err := reader.ReadString('\n')
+				if err != nil && line == "" {
+					return
+				}
 				// Wait for the dispatcher to be ready to accept, or cancellation
 				select {
 				case <-bgCtx.Done():
@@ -113,10 +116,6 @@ func newInteractiveReader(ctx context.Context, r *bufio.Reader) *interactiveRead
 				return
 			case req := <-reqCh:
 				if eof {
-					select {
-					case req.replyCh <- "":
-					case <-req.ctx.Done():
-					}
 					close(req.replyCh)
 					continue
 				}
@@ -131,10 +130,6 @@ func newInteractiveReader(ctx context.Context, r *bufio.Reader) *interactiveRead
 				case line, ok := <-readDone:
 					if !ok {
 						eof = true
-						select {
-						case req.replyCh <- "":
-						case <-req.ctx.Done():
-						}
 					} else {
 						select {
 						case req.replyCh <- line:
@@ -156,8 +151,8 @@ func (ir *interactiveReader) Close() {
 
 // readLine reads a single line from reader, aggressively trimming all leading
 // and trailing whitespace including \r\n (important for TTY and piped input).
-// Returns an empty string on EOF, read error, or context cancellation.
-func (ir *interactiveReader) readLine(ctx context.Context) string {
+// Returns ("", false) on EOF, read error, or context cancellation.
+func (ir *interactiveReader) readLine(ctx context.Context) (string, bool) {
 	replyCh := make(chan string, 1)
 	req := readRequest{
 		replyCh: replyCh,
@@ -166,22 +161,22 @@ func (ir *interactiveReader) readLine(ctx context.Context) string {
 
 	select {
 	case <-ctx.Done():
-		return ""
+		return "", false
 	case <-ir.ctx.Done():
-		return ""
+		return "", false
 	case ir.reqCh <- req:
 	}
 
 	select {
 	case <-ctx.Done():
-		return ""
+		return "", false
 	case <-ir.ctx.Done():
-		return ""
+		return "", false
 	case line, ok := <-replyCh:
 		if !ok {
-			return ""
+			return "", false
 		}
-		return strings.TrimSpace(line)
+		return strings.TrimSpace(line), true
 	}
 }
 
@@ -190,26 +185,7 @@ func (ir *interactiveReader) readLine(ctx context.Context) string {
 // It accepts the context to avoid blocking forever if a shutdown signal is received.
 func (ir *interactiveReader) pressEnterToContinue(ctx context.Context) {
 	printer.Print("\nPress [Enter] to return to the menu...")
-
-	replyCh := make(chan string, 1)
-	req := readRequest{
-		replyCh: replyCh,
-		ctx:     ctx,
-	}
-
-	select {
-	case <-ctx.Done():
-		return
-	case <-ir.ctx.Done():
-		return
-	case ir.reqCh <- req:
-	}
-
-	select {
-	case <-ctx.Done():
-	case <-ir.ctx.Done():
-	case <-replyCh:
-	}
+	_, _ = ir.readLine(ctx)
 }
 
 // PrintCheckResults renders a formatted table of version check results.
@@ -357,11 +333,14 @@ func RunInteractiveMenu(
 		banner(version)
 		menu()
 
-		choice := ir.readLine(ctx)
+		choice, ok := ir.readLine(ctx)
 
-		// Check for context cancellation after blocking on readLine
+		// Check for context cancellation or EOF after blocking on readLine
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if !ok {
+			return nil
 		}
 
 		switch choice {

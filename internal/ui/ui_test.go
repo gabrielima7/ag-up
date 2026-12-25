@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"io"
+	"os"
 	"runtime"
 	"strings"
 	"testing"
@@ -34,7 +35,7 @@ func TestUIGoroutineLeak(t *testing.T) {
 
 	for i := 0; i < 10; i++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
-		ir.readLine(ctx)
+		_, _ = ir.readLine(ctx)
 		cancel()
 	}
 
@@ -61,18 +62,18 @@ func TestUIPostEOF(t *testing.T) {
 	defer ir.Close()
 
 	// First read gets "hello"
-	line1 := ir.readLine(rootCtx)
-	if line1 != "hello" {
-		t.Fatalf("expected 'hello', got %q", line1)
+	line1, ok := ir.readLine(rootCtx)
+	if !ok || line1 != "hello" {
+		t.Fatalf("expected ('hello', true), got (%q, %v)", line1, ok)
 	}
 
-	// Subsequent reads should return "" immediately without blocking/hanging
+	// Subsequent reads should return ("", false) immediately without blocking/hanging
 	for i := 0; i < 5; i++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-		line := ir.readLine(ctx)
+		line, ok := ir.readLine(ctx)
 		cancel()
-		if line != "" {
-			t.Fatalf("expected empty string on EOF, got %q", line)
+		if ok || line != "" {
+			t.Fatalf("expected ('', false) on EOF, got (%q, %v)", line, ok)
 		}
 	}
 }
@@ -88,9 +89,28 @@ func TestUICloseCancellation(t *testing.T) {
 	// Subsequent readLine on another context should immediately exit/return ""
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
-	line := ir.readLine(ctx)
-	if line != "" {
-		t.Fatalf("expected empty string after ir.Close(), got %q", line)
+	line, ok := ir.readLine(ctx)
+	if ok || line != "" {
+		t.Fatalf("expected ('', false) after ir.Close(), got (%q, %v)", line, ok)
 	}
 }
 
+func TestRunInteractiveMenuExitsOnEOF(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("create pipe: %v", err)
+	}
+	_ = w.Close()
+	t.Cleanup(func() { _ = r.Close() })
+
+	origStdin := os.Stdin
+	os.Stdin = r
+	t.Cleanup(func() { os.Stdin = origStdin })
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	if err := RunInteractiveMenu(ctx, nil, 1, "v0.0.0-test"); err != nil {
+		t.Fatalf("expected nil on stdin EOF, got %v", err)
+	}
+}
